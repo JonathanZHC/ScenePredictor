@@ -289,10 +289,25 @@ class SceneCloudAssembler:
             intr = frame.intrinsics
             excluded = self._exclusion_mask_gpu(result, tuple(depth_cpu.shape), len(views))
             views.append((depth_cpu, (float(intr.fx), float(intr.fy), float(intr.cx), float(intr.cy)), np.asarray(world_from_camera, dtype=np.float32), excluded))
-            masks.append(getattr(cam, "occluder_mask", None))
+            masks.append(self._occluder_image(cam))
             unzoned.append(getattr(cam, "depth_unzoned_gpu", None))
             far.append(getattr(cam, "far_mask", None))
         return self._remembered(self._rest_points_from_views(views), views, masks, unzoned, far)
+
+    @staticmethod
+    def _occluder_image(cam):
+        """Occluder image of a view for the static memory: the measured depths of the removed (robot) pixels when the
+        producer supplied them (float; pixels of the mask without a depth become -1 = unknown depth), else the bool mask."""
+        mask, occ = getattr(cam, "occluder_mask", None), getattr(cam, "occluder_depth", None)
+        if occ is None or mask is None:
+            return mask
+        occ = occ if torch.is_tensor(occ) else torch.as_tensor(np.asarray(occ, dtype=np.float32))
+        m = mask if torch.is_tensor(mask) else torch.as_tensor(np.asarray(mask))
+        m = (m != 0).to(occ.device)
+        if tuple(m.shape) != tuple(occ.shape):
+            return mask
+        occ = occ.to(torch.float32)
+        return torch.where(m, torch.where(torch.isfinite(occ) & (occ > 0), occ, torch.full_like(occ, -1.0)), torch.zeros_like(occ))
 
     @staticmethod
     def _depth_view(depth_host, depth_gpu):
@@ -312,7 +327,7 @@ class SceneCloudAssembler:
                 continue
             K = np.asarray(cam.K, dtype=np.float64).reshape(3, 3)
             views.append((depth_cpu, (float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])), np.asarray(cam.T_world_camera, dtype=np.float32), None))
-            masks.append(getattr(cam, "occluder_mask", None))
+            masks.append(self._occluder_image(cam))
             unzoned.append(getattr(cam, "depth_unzoned_gpu", None))
             far.append(getattr(cam, "far_mask", None))
         return self._remembered(self._rest_points_from_views(views), views, masks, unzoned, far)

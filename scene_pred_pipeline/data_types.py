@@ -24,6 +24,10 @@ class CameraFrameCpu:
     # upstream self-filter). The static memory keeps remembered points behind these pixels without a timeout; pixels
     # without depth for any other reason (holes, out of range) are "unknown" and expire.
     occluder_mask: "object | None" = None
+    # Optional float [H, W] (host array or CUDA tensor), with occluder_mask: the depth [m] the camera MEASURED at those
+    # pixels before it was removed, 0 elsewhere. With it the static memory keeps only what is at or behind the robot on a
+    # robot pixel and treats a point in front of it as seen through (the robot was seen through its place).
+    occluder_depth: "object | None" = None
     # Set by the pipeline's zone (zone.py): the depth image as it arrived, before the points outside the zone were
     # blanked in depth / depth_gpu. Read by the static memory's visibility test, which must see past the zone.
     depth_unzoned_gpu: "object | None" = None

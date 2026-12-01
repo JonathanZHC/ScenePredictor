@@ -23,11 +23,11 @@ def _K():
     return np.array([[FX, 0.0, W / 2], [0.0, FY, H / 2], [0.0, 0.0, 1.0]], dtype=np.float32)
 
 
-def _frame(depth: np.ndarray, T=None, name="camera_0", stamp=0, mask=None, far=None):
+def _frame(depth: np.ndarray, T=None, name="camera_0", stamp=0, mask=None, far=None, occ=None):
     cam = CameraFrameCpu(camera_name=name, stamp_ns=stamp, rgb=np.zeros((H, W, 3), dtype=np.uint8),
                          depth=depth.astype(np.float32), K=_K(),
                          T_world_camera=np.eye(4, dtype=np.float32) if T is None else T,
-                         optical_frame_id=f"{name}_color_optical_frame", occluder_mask=mask, far_mask=far)
+                         optical_frame_id=f"{name}_color_optical_frame", occluder_mask=mask, far_mask=far, occluder_depth=occ)
     return MultiCameraFrame(stamp_ns=stamp, cameras={name: cam})
 
 
@@ -49,10 +49,10 @@ def _output():
     )
 
 
-def _cycle(asm, depth, T=None, mask=None, forget=None, near=None, far=None):
+def _cycle(asm, depth, T=None, mask=None, forget=None, near=None, far=None, occ=None):
     """One cycle: the cloud, then the deferred half of the memory (forget / near: functions cloud -> rest rows)."""
     out = _output()
-    asm.assemble(out, _frame(depth, T, mask=mask, far=far))
+    asm.assemble(out, _frame(depth, T, mask=mask, far=far, occ=occ))
     pts = out.scene_points
     asm.finish_memory(forget(pts) if forget else None, near(pts) if near else None)
     return pts
@@ -470,3 +470,57 @@ def test_candidates_beside_the_robot_are_not_held():
     for _ in range(8):
         _cycle(asm, _scene(plate=True), near=near_object)
     assert n > 0 and _near_depth(asm, OBJECT_Z) == n
+
+
+def test_points_in_front_of_the_robot_are_seen_through():
+    """On a robot pixel only what is AT or BEHIND the robot is hidden. With the depth the camera measured on the removed
+    pixels (occluder_depth) a remembered point IN FRONT of the robot is released: the camera saw the robot through its place."""
+    robot = np.zeros((H, W), dtype=bool); robot[8:24, 8:24] = True
+    for reference in (False, True):
+        for robot_depth, kept in ((0.9, False), (0.5, True), (0.3, True)):      # plate at 0.5 m: robot behind / at / in front of it
+            asm = _assembler(reference_path=reference, empty_frames_to_delete=2, unknown_frames_to_delete=30)
+            scene = np.full((H, W), 1.0, dtype=np.float32)
+            scene[8:24, 8:24] = 0.5                                              # a plate in front of the wall
+            n = _cycle(asm, scene).shape[0]
+            wall_only = _assembler(reference_path=reference); n_wall_visible = None
+            hidden = np.full((H, W), 1.0, dtype=np.float32); hidden[8:24, 8:24] = 0.0      # the plate is gone, the robot fills its pixels
+            occ = np.where(robot, robot_depth, 0.0).astype(np.float32)
+            for _ in range(4):
+                pts = _cycle(asm, hidden, mask=robot, occ=occ)
+            plate = int(((pts[:, 2] - 0.5).abs() < 0.05).sum())
+            assert (plate > 0) == kept, (reference, robot_depth, plate)
+            if kept:
+                assert pts.shape[0] == n                                         # nothing lost: plate and the wall behind it
+            # the wall behind the robot (1.0 m) is hidden in every case and stays
+            assert int(((pts[:, 2] - 1.0).abs() < 0.05).sum()) > 0
+    # without depths (bool mask only) every point on a robot pixel is kept, as before
+    asm = _assembler(empty_frames_to_delete=2)
+    scene = np.full((H, W), 1.0, dtype=np.float32); scene[8:24, 8:24] = 0.5
+    n = _cycle(asm, scene).shape[0]
+    hidden = np.full((H, W), 1.0, dtype=np.float32); hidden[8:24, 8:24] = 0.0
+    for _ in range(4):
+        assert _cycle(asm, hidden, mask=robot).shape[0] == n
+    # a removed pixel without a measured depth (0 / inf in occluder_depth) is an occluder of unknown depth: kept
+    asm = _assembler(empty_frames_to_delete=2); _cycle(asm, scene)
+    for _ in range(4):
+        assert _cycle(asm, hidden, mask=robot, occ=np.zeros((H, W), dtype=np.float32)).shape[0] == n
+
+
+def test_fused_kernel_matches_reference_path_with_occluder_depths():
+    from scene_pred_pipeline import static_memory_kernel
+    if not static_memory_kernel.available(DEV):
+        pytest.skip("Triton not available")
+    rng = np.random.default_rng(2)
+    fused = _assembler(empty_frames_to_delete=1, seen_unrefreshed_frames_to_delete=2)
+    ref = _assembler(empty_frames_to_delete=1, seen_unrefreshed_frames_to_delete=2, reference_path=True)
+    for k in range(8):
+        d = (1.0 + 0.003 * rng.standard_normal((H, W))).astype(np.float32)
+        if k < 3:
+            d[6:22, 6:22] = 0.5                                           # a plate, then the robot moves over its place
+        robot = np.zeros((H, W), dtype=bool); robot[4 + k:18 + k, 8:24] = k >= 3
+        occ = np.where(robot, 0.3 + 0.1 * k, 0.0).astype(np.float32)     # the robot's depth sweeps from in front of the plate to behind the wall
+        occ[robot & (rng.random((H, W)) < 0.1)] = 0.0                    # some removed pixels without a depth
+        d[robot] = 0.0
+        a = _cycle(fused, d, mask=robot, occ=occ); b = _cycle(ref, d, mask=robot, occ=occ)
+        assert a.shape == b.shape
+        assert torch.equal(fused.static_memory.keys, ref.static_memory.keys)

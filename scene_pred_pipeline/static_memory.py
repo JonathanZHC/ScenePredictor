@@ -8,10 +8,14 @@ ray proves that its place is empty:
     for each remembered point and each camera, project it into the (filtered) depth image and compare the
     projected depth z with the observed depth d of the pixel (3x3 neighbourhood):
         seen      |d - z| <= margin(z)                 -> refreshed by the current rest point of its voxel
-        occluded  d < z - margin (something in front), or the pixel is in the camera's occluder mask (the robot,
-                  removed by the self-filter)            -> kept as it is, for as long as it lasts
-        empty     all valid neighbours have d > z + margin (the ray passed through the point) and the pixel itself
-                  is not a robot pixel -> delete after `empty_frames_to_delete` consecutive cycles. A depth beyond the
+        occluded  d < z - margin (something in front), or the pixel is an occluder pixel (the robot, removed by the
+                  self-filter) whose own depth is not beyond the point: the point is AT or BEHIND the robot
+                                                         -> kept as it is, for as long as it lasts
+                  A point IN FRONT of the robot on such a pixel (occluder depth > z + margin) is not hidden: the camera
+                  saw the robot through its place. The occluder's depth then counts like any measured depth in the
+                  `empty` test below. Without occluder depths (a bool mask) every point on a robot pixel is kept.
+        empty     all valid neighbours have d > z + margin (the ray passed through the point; robot pixels with their
+                  occluder depth) and the pixel itself is not an occluder of unknown depth -> delete after `empty_frames_to_delete` consecutive cycles. A depth beyond the
                   rest scene's range counts (a far wall; a pixel the camera reported as TOO FAR, which the assembler
                   hands over as FAR_DEPTH_M): out of range is not out of evidence
         unknown   no evidence from any camera (holes, out of range, outside the image) -> kept for
@@ -497,8 +501,13 @@ class StaticMemory:
         for view, (depth, intr, world_from_camera, _excluded) in enumerate(views):
             mask = masks[view] if masks is not None and view < len(masks) else None
             if mask is not None:
+                # occluder image, float32: 0 = none, > 0 = the occluder's measured depth, < 0 = occluder of unknown depth.
+                # A bool mask (no depths) is all "unknown depth": points on those pixels are kept, wherever they are.
                 mask = mask.to(self.device) if torch.is_tensor(mask) else torch.as_tensor(np.asarray(mask), device=self.device)
-                mask = (mask != 0) if mask.dtype != torch.bool else mask
+                if mask.dtype == torch.bool or not mask.dtype.is_floating_point:
+                    mask = torch.where(mask != 0, -1.0, 0.0).to(torch.float32)
+                else:
+                    mask = torch.nan_to_num(mask.to(torch.float32), nan=-1.0, posinf=-1.0, neginf=-1.0)
                 if tuple(mask.shape) != tuple(depth.shape):
                     mask = None
             if torch.is_tensor(depth):
@@ -516,7 +525,7 @@ class StaticMemory:
                     self.points, depth.contiguous(), self._cam_cache[view][2], (fx, fy, cx, cy),
                     (self._min_depth, _NO_MAX), min_z,
                     (float(self.cfg.depth_sigma_a_m), float(self.cfg.depth_sigma_b_per_m), float(self.cfg.margin_sigmas), self._min_margin),
-                    self._half, seen8, empty8, known8, mask.contiguous().to(torch.int8) if mask is not None else None,
+                    self._half, seen8, empty8, known8, mask.contiguous() if mask is not None else None,
                 )
                 continue
             p = torch.addmm(cam_from_world[:, 3], self.points, cam_from_world[:, :3].T)   # [M, 3] camera frame
@@ -531,6 +540,8 @@ class StaticMemory:
             # a pixel the camera reported as too far) is a measurement all the same: the ray passed everything nearer.
             valid = depth >= self._min_depth
             d_inf = torch.where(valid, depth, torch.full_like(depth, float("inf")))
+            if mask is not None:                         # an occluder pixel with a measured depth is a surface at that depth
+                d_inf = torch.where(mask >= self._min_depth, mask, d_inf)
             d_min = -F.max_pool2d(-d_inf[None, None], k, stride=1, padding=self._half)[0, 0] if self._half > 0 else d_inf
             d_c = depth.reshape(-1).index_select(0, flat)
             d_n = d_min.reshape(-1).index_select(0, flat)
@@ -540,9 +551,11 @@ class StaticMemory:
             empty = in_img & (d_n > zs + margin) & torch.isfinite(d_n)
             occluded = in_img & c_valid & (d_c < zs - margin)
             if mask is not None:
-                robot = in_img & mask.reshape(-1).index_select(0, flat)
-                occluded |= robot
-                empty &= ~robot                          # behind a robot pixel: the rays beside it say nothing about the point
+                # behind or at an occluder (the robot), or on an occluder of unknown depth: hidden, kept. In front of a
+                # measured occluder the ray passed through the point: the emptiness test above decides, as for any surface.
+                o_c = mask.reshape(-1).index_select(0, flat)
+                occluded |= in_img & ((o_c < 0.0) | ((o_c > 0.0) & (o_c <= zs + margin)))
+                empty &= ~(in_img & (o_c < 0.0))
             seen_any |= seen
             empty_any |= empty
             known_any |= seen | empty | occluded
