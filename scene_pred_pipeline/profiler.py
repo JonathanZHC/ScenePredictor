@@ -30,6 +30,7 @@ class CycleProfiler:
         ("runner_stage_scale", "stage + scale"),
         ("runner_encode", "encode"),
         ("runner_decode", "decode"),
+        ("runner_uncertainty_head", "uncertainty head (stateful)"),
     )
     _DIFFLOW_DETAIL = _DIFFLOW_RUNNER + (("difflow_other", "other"),)
     _ASYNC = (

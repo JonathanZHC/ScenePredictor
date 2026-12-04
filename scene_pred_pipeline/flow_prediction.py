@@ -649,6 +649,10 @@ class DifFlowPredictor:
                 track_labels=track_labels,
             )
 
+            # A stateful uncertainty head (memory of the previous pair) scales the flow it carries by dt / previous dt.
+            set_pair_dt = getattr(self.runner, "set_pair_dt", None)
+            if set_pair_dt is not None:
+                set_pair_dt(float(pair.dt_s))
             if self.runner.replay_next() is None:
                 raise RuntimeError("DifFlow3D did not produce a pair output")
 
