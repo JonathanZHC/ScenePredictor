@@ -13,7 +13,7 @@ from rclpy.node import Node
 from scene_pred_pipeline import ScenePredictionPipeline, load_config
 from scene_pred_pipeline.ros_input import MultiCameraRosInput
 from scene_pred_pipeline.ros_loop import GIL_SWITCH_INTERVAL_S, PerceptionLoop
-from scene_pred_pipeline.ros_output import RosVisualizer
+from scene_pred_pipeline.viz_process import make_visualizer
 
 
 class ScenePredictorNode(Node):
@@ -23,7 +23,7 @@ class ScenePredictorNode(Node):
         super().__init__("scene_predictor")
         self.config = load_config(config_path)
         self.pipeline = ScenePredictionPipeline(self.config)
-        self.visualizer = RosVisualizer(self, self.config, tracker_config=self.pipeline.tracker_config)
+        self.visualizer = make_visualizer(self, self.config, tracker_config=self.pipeline.tracker_config)
         self.loop = PerceptionLoop(
             self,
             self.pipeline,

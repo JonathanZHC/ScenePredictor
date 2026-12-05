@@ -231,6 +231,9 @@ class PerceptionLoop:
         if self._worker.is_alive():
             self._worker.join()
         self.publisher.stop()
+        close_visualizer = getattr(self.visualizer, "close", None)      # visualization process (viz_process.py)
+        if close_visualizer is not None:
+            close_visualizer()
         try:
             self.pipeline.close()
         except Exception:

@@ -446,6 +446,12 @@ class OutputConfig:
     uncertainty_marker_max: int = 150
     uncertainty_marker_alpha: float = 0.35
     uncertainty_marker_publish_hz: float = 10.0
+    # true: the visualization topics above are built and published by a second process (viz_process.py; same topic
+    # names, node scene_predictor_viz). The pipeline process only copies the tensors of subscribed topics into shared
+    # memory, so RViz no longer costs it interpreter time (replay 2026-12-05, every topic subscribed: frame in hand ->
+    # command p95 40 ms in one process). false: published by the pipeline process's publisher thread.
+    visualization_process: bool = False
+    visualization_process_slot_mb: float = 128.0      # largest snapshot (three are mapped; pages are used on demand)
     profile_interval_frames: int = 30
 
 

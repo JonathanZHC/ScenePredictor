@@ -20,6 +20,12 @@ from .config import PipelineConfig
 from .data_types import SceneVelocityOutput
 
 
+# Topic groups of RosVisualizer.publish (`only`, demand()); the order is the bit order of the visualization process's
+# demand mask (viz_process.py).
+VISUALIZATION_KEYS = ("scene_cloud", "rest", "tracked", "velocity", "markers", "uncertainty", "source_anchors",
+                      "warped_anchors", "outliers", "rgb", "masks")
+
+
 _EXCLUDED_OVERLAY_COLOR = np.asarray([255, 70, 220], dtype=np.uint8)
 
 
@@ -841,14 +847,28 @@ class RosVisualizer:
         )
         return due
 
-    def publish(self, output: SceneVelocityOutput) -> None:
+    def demand(self) -> set[str]:
+        """The topic groups (VISUALIZATION_KEYS) that have a subscriber right now."""
+        publishers = {
+            "scene_cloud": (self.scene_cloud_pub,), "rest": (self.rest_scene_pub,), "tracked": (self.tracked_pub,),
+            "velocity": (self.velocity_pub,), "markers": (self.marker_pub,), "uncertainty": (self.uncertainty_marker_pub,),
+            "source_anchors": (self.source_anchor_pub,), "warped_anchors": (self.warped_anchor_pub,),
+            "outliers": (self.outlier_removed_pub,), "rgb": tuple(self.annotated_rgb_pubs.values()),
+            "masks": tuple(self.mask_pubs.values()),
+        }
+        return {key for key, group in publishers.items() if any(self._subscribed(p) for p in group)}
+
+    def publish(self, output: SceneVelocityOutput, only: set[str] | None = None) -> None:
+        """Publish the subscribed topics of `output`. `only` (the visualization process): exactly these topic groups,
+        without the rate gates - the pipeline process applied them when it chose what to hand over."""
         frame = self.config.ros.world_frame
+        wanted = (lambda key: True) if only is None else (lambda key: key in only)
 
         # Merged scene cloud copy: own (lower) rate, independent of the RViz gate.
         if (
             self.scene_cloud_pub is not None
             and output.scene_points is not None
-            and self._scene_cloud_due()
+            and (self._scene_cloud_due() if only is None else "scene_cloud" in only)
             and self._subscribed(self.scene_cloud_pub)
         ):
             keep = self._visualization_mask(output.scene_points)
@@ -864,13 +884,13 @@ class RosVisualizer:
 
         # Rate-limit before *any* subscriber query or expensive visualization work.
         # One decision gates every topic, keeping RGB/masks/PCDs/markers frame-aligned.
-        if not self._visualization_publish_due():
+        if only is None and not self._visualization_publish_due():
             return
 
-        if self._subscribed(self.tracked_pub):
+        if wanted("tracked") and self._subscribed(self.tracked_pub):
             self.tracked_pub.publish(_tracked_cloud(self.node, output, frame))
 
-        if self._subscribed(self.rest_scene_pub):
+        if wanted("rest") and self._subscribed(self.rest_scene_pub):
             if output.scene_points is not None:
                 rest_points = output.scene_points[output.scene_num_dynamic:]
                 keep = self._visualization_mask(rest_points)
@@ -882,7 +902,7 @@ class RosVisualizer:
                 _xyz_cloud(self.node, rest_points, output.stamp_ns, frame)
             )
 
-        if self._subscribed(self.velocity_pub):
+        if wanted("velocity") and self._subscribed(self.velocity_pub):
             self.velocity_pub.publish(
                 _velocity_cloud(
                     self.node, output.flow_points, output.flow_velocity,
@@ -891,16 +911,16 @@ class RosVisualizer:
             )
 
         lines = None
-        if self._subscribed(self.marker_pub):
+        if wanted("markers") and self._subscribed(self.marker_pub):
             lines = self._velocity_lines(output)
             self._publish_markers(output, lines)
 
-        if self._uncertainty_markers_due() and self._subscribed(self.uncertainty_marker_pub):
+        if (self._uncertainty_markers_due() if only is None else "uncertainty" in only) and self._subscribed(self.uncertainty_marker_pub):
             if lines is None:
                 lines = self._velocity_lines(output)
             self._publish_uncertainty_markers(output, lines)
 
-        if self._subscribed(self.source_anchor_pub):
+        if wanted("source_anchors") and self._subscribed(self.source_anchor_pub):
             self.source_anchor_pub.publish(
                 _xyzrgb_cloud(
                     self.node,
@@ -910,7 +930,7 @@ class RosVisualizer:
                     (80, 150, 240),
                 )
             )
-        if self._subscribed(self.warped_anchor_pub):
+        if wanted("warped_anchors") and self._subscribed(self.warped_anchor_pub):
             self.warped_anchor_pub.publish(
                 _xyzrgb_cloud(
                     self.node,
@@ -921,7 +941,7 @@ class RosVisualizer:
                 )
             )
 
-        if self._subscribed(self.outlier_removed_pub):
+        if wanted("outliers") and self._subscribed(self.outlier_removed_pub):
             self.outlier_removed_pub.publish(
                 _xyzrgb_cloud(
                     self.node,
@@ -932,7 +952,7 @@ class RosVisualizer:
                 )
             )
 
-        if self.annotated_rgb_pubs:
+        if self.annotated_rgb_pubs and wanted("rgb"):
             self._publish_annotated_rgb(output)
-        if self.mask_pubs:
+        if self.mask_pubs and wanted("masks"):
             self._publish_masks(output)
